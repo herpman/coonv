@@ -79,7 +79,6 @@ jobs:
                           continue
                       keyword, timerange = line.split("|", 1)
                       keyword = keyword.strip().lower()
-                      # Normalisasi spasi pada rentang waktu, misal "02:10 - 02:50" -> "02:10-02:50"
                       timerange = re.sub(r"\s*-\s*", "-", timerange.strip())
                       if keyword and timerange:
                           rules.append((keyword, timerange))
@@ -96,13 +95,24 @@ jobs:
                       if timerange not in matched_ranges:
                           matched_ranges.append(timerange)
 
-              if trim_mode == "only_matched" and not matched_ranges:
-                  continue
-
-              matrix.append({
-                  "file": filename,
-                  "trim": "; ".join(matched_ranges)
-              })
+              if not matched_ranges:
+                  if trim_mode == "only_matched":
+                      continue
+                  matrix.append({
+                      "file": filename,
+                      "trim": "",
+                      "part": 0,
+                      "total_parts": 0
+                  })
+              else:
+                  total = len(matched_ranges)
+                  for idx, tr in enumerate(matched_ranges, start=1):
+                      matrix.append({
+                          "file": filename,
+                          "trim": tr,
+                          "part": idx,
+                          "total_parts": total
+                      })
 
           with open("tmp/matrix.json", "w", encoding="utf-8") as out:
               json.dump(matrix, out, ensure_ascii=False)
@@ -115,10 +125,11 @@ jobs:
           TRIM_MODE: ${{ github.event.inputs.TRIM_MODE }}
 
   convert:
-    name: Convert ${{ matrix.item.file }}
+    name: Convert ${{ matrix.item.file }} (part ${{ matrix.item.part }}/${{ matrix.item.total_parts }})
     needs: list-videos
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         item: ${{ fromJson(needs.list-videos.outputs.matrix) }}
 
@@ -140,6 +151,8 @@ jobs:
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           TRIM_RANGES: "${{ matrix.item.trim }}"
+          PART_NUM: "${{ matrix.item.part }}"
+          TOTAL_PARTS: "${{ matrix.item.total_parts }}"
           FPS: ${{ github.event.inputs.FPS }}
           RESOLUTION: ${{ github.event.inputs.RESOLUTION }}
           CRF: ${{ github.event.inputs.CRF }}
