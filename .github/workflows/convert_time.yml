@@ -1,0 +1,150 @@
+name: Time Video Encoding
+
+on:
+  workflow_dispatch:
+    inputs:
+      FPS:
+        description: 'FPS (e.g., source, 24)'
+        required: false
+        default: 'source'
+      RESOLUTION:
+        description: 'Resolution (e.g., source, 1280:-2)'
+        required: false
+        default: 'source'
+      CRF:
+        description: 'Constant Rate Factor'
+        required: false
+        default: '29.5'
+      DEBLOCK:
+        description: 'Deblock settings (e.g., 0:0)'
+        required: false
+        default: '0:0'
+      RD:
+        description: 'RD value'
+        required: false
+        default: '6'
+      PSY_RD:
+        description: 'Psy-RD value'
+        required: false
+        default: '1.00'
+      AQ_MODE:
+        description: 'AQ Mode (e.g., 2)'
+        required: false
+        default: '2'
+      AQ_STRENGTH:
+        description: 'AQ Strength'
+        required: false
+        default: '1.00'
+      TRIM_MODE:
+        description: 'Trim behavior: auto (use time.txt if matched, else full) or only_matched (skip unmatched files)'
+        required: false
+        default: 'auto'
+
+jobs:
+  list-videos:
+    name: List videos from rclone remote
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build-matrix.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Rclone
+        uses: AnimMouse/setup-rclone@v1
+        with:
+          rclone_config: ${{ secrets.RCLONE_CONF }}
+
+      - name: Get list of videos and match with time.txt
+        id: build-matrix
+        run: |
+          mkdir -p tmp
+          rclone lsf HerpDrive:dwhelper --files-only \
+            --include "*.mp4" --include "*.mkv" --include "*.mov" --include "*.avi" --include "*.webm" \
+            > tmp/filelist.txt
+
+          python3 - << 'EOF'
+          import json
+          import os
+          import re
+
+          trim_mode = os.environ.get("TRIM_MODE", "auto").strip().lower()
+          rules = []
+
+          if os.path.exists("time.txt"):
+              with open("time.txt", "r", encoding="utf-8") as f:
+                  for raw_line in f:
+                      line = raw_line.strip()
+                      if not line or line.startswith("#") or "|" not in line:
+                          continue
+                      keyword, timerange = line.split("|", 1)
+                      keyword = keyword.strip().lower()
+                      # Normalisasi spasi pada rentang waktu, misal "02:10 - 02:50" -> "02:10-02:50"
+                      timerange = re.sub(r"\s*-\s*", "-", timerange.strip())
+                      if keyword and timerange:
+                          rules.append((keyword, timerange))
+
+          with open("tmp/filelist.txt", "r", encoding="utf-8") as f:
+              files = [line.strip() for line in f if line.strip()]
+
+          matrix = []
+          for filename in files:
+              lower_name = filename.lower()
+              matched_ranges = []
+              for keyword, timerange in rules:
+                  if keyword in lower_name:
+                      if timerange not in matched_ranges:
+                          matched_ranges.append(timerange)
+
+              if trim_mode == "only_matched" and not matched_ranges:
+                  continue
+
+              matrix.append({
+                  "file": filename,
+                  "trim": "; ".join(matched_ranges)
+              })
+
+          with open("tmp/matrix.json", "w", encoding="utf-8") as out:
+              json.dump(matrix, out, ensure_ascii=False)
+
+          print("Generated matrix:", json.dumps(matrix, indent=2, ensure_ascii=False))
+          EOF
+
+          echo "matrix=$(cat tmp/matrix.json)" >> $GITHUB_OUTPUT
+        env:
+          TRIM_MODE: ${{ github.event.inputs.TRIM_MODE }}
+
+  convert:
+    name: Convert ${{ matrix.item.file }}
+    needs: list-videos
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        item: ${{ fromJson(needs.list-videos.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Rclone
+        uses: AnimMouse/setup-rclone@v1
+        with:
+          rclone_config: ${{ secrets.RCLONE_CONF }}
+
+      - name: Run conversion script for single file
+        run: |
+          mkdir -p scripts
+          rclone copy DBOX:scripts ./scripts
+          chmod +x ./scripts/convert_single_video.sh
+          ./scripts/convert_single_video.sh "${{ matrix.item.file }}"
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          TRIM_RANGES: "${{ matrix.item.trim }}"
+          FPS: ${{ github.event.inputs.FPS }}
+          RESOLUTION: ${{ github.event.inputs.RESOLUTION }}
+          CRF: ${{ github.event.inputs.CRF }}
+          DEBLOCK: ${{ github.event.inputs.DEBLOCK }}
+          RD: ${{ github.event.inputs.RD }}
+          PSY_RD: ${{ github.event.inputs.PSY_RD }}
+          AQ_MODE: ${{ github.event.inputs.AQ_MODE }}
+          AQ_STRENGTH: ${{ github.event.inputs.AQ_STRENGTH }}
