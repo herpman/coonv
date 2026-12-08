@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       URL:
-        description: 'URL File yang ingin di-download (atau isi urls.txt di repo)'
+        description: 'URL File yang ingin di-download (kosongkan jika pakai urls.txt di repo)'
         required: false
         default: ''
         type: string
@@ -18,6 +18,14 @@ on:
           - wget
           - curl
           - gdown
+      MATRIX:
+        description: 'Jalankan paralel per URL (matrix) atau satu job berurutan?'
+        required: true
+        default: 'yes'
+        type: choice
+        options:
+          - 'yes'
+          - 'no'
       EXTRACT:
         description: 'Ekstrak file jika berupa arsip (zip/tar/rar/dll)?'
         required: true
@@ -33,8 +41,52 @@ on:
         type: string
 
 jobs:
-  download-and-transfer:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Disable man-db auto-update
+        run: |
+          echo 'set man-db/auto-update false' | sudo debconf-communicate
+          sudo dpkg-reconfigure man-db
+
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Prepare Source URLs & Matrix
+        id: set-matrix
+        run: |
+          INPUT_URL="${{ github.event.inputs.URL }}"
+          if [ -n "$INPUT_URL" ]; then
+            echo "$INPUT_URL" > urls.txt
+          fi
+
+          if [ ! -f "urls.txt" ]; then
+            echo "Error: urls.txt tidak ditemukan dan input URL kosong!"
+            exit 1
+          fi
+
+          echo "Daftar URL yang akan diproses:"
+          cat urls.txt
+
+          if [ "${{ github.event.inputs.MATRIX }}" = "yes" ]; then
+            urls=$(grep -v '^#' urls.txt | awk NF | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          else
+            # Mode single job: bungkus seluruh daftar URL menjadi 1 item agar diproses berurutan dalam 1 job
+            all_lines=$(grep -v '^#' urls.txt | awk NF | paste -sd $'\n' -)
+            urls=$(printf '%s' "$all_lines" | jq -R -s -c '[ . ]')
+          fi
+
+          echo "matrix=$urls" >> $GITHUB_OUTPUT
+
+  download-and-transfer:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        item: ${{ fromJson(needs.prepare.outputs.matrix) }}
+      fail-fast: false
 
     steps:
       - name: Checkout
@@ -52,24 +104,11 @@ jobs:
         with:
           rclone_config: ${{ secrets.RCLONE_CONF }}
 
-      - name: Prepare Folders & Source URLs
+      - name: Prepare Folders & Item List
         run: |
-          # Buat dua folder terpisah: Folder A (downloads) & Folder B (ready_to_upload)
-          rm -rf downloads ready_to_upload
+          rm -rf downloads ready_to_upload active_urls.txt
           mkdir -p downloads ready_to_upload
-          
-          INPUT_URL="${{ github.event.inputs.URL }}"
-          if [ -n "$INPUT_URL" ]; then
-            echo "$INPUT_URL" > urls.txt
-          fi
-
-          if [ ! -f "urls.txt" ]; then
-            echo "Error: urls.txt tidak ditemukan dan input URL kosong!"
-            exit 1
-          fi
-
-          echo "Daftar URL yang akan diproses:"
-          cat urls.txt
+          printf '%s\n' "${{ matrix.item }}" > active_urls.txt
 
       - name: Download Files to Folder A
         run: |
@@ -118,6 +157,7 @@ jobs:
             URL=$(echo "$RAW_LINE" | awk -F'|' '{print $1}' | xargs)
             EXPLICIT_TYPE=$(echo "$RAW_LINE" | awk -F'|' '{if (NF>1) print $2}' | xargs | tr '[:upper:]' '[:lower:]')
             ACTIVE_TOOL="$TOOL"
+            IS_MF=false
 
             echo "---------------------------------------------------"
             echo "Memproses: $URL (Type: ${EXPLICIT_TYPE:-auto}, Tool: $ACTIVE_TOOL)"
@@ -126,6 +166,7 @@ jobs:
             if [ "$EXPLICIT_TYPE" = "gdown" ] || [ "$EXPLICIT_TYPE" = "gdrive" ]; then
               ACTIVE_TOOL="gdown"
             elif [[ "$URL" == *"mediafire.com"* ]]; then
+              IS_MF=true
               echo "Mendeteksi link MediaFire, mengekstrak direct link..."
               DIRECT_URL=$(python3 ../get_mf.py "$URL")
 
@@ -138,26 +179,35 @@ jobs:
             fi
 
             if [[ "$URL" =~ mega\.nz ]]; then
-              megadl "$URL" --path .
+              megadl "$URL" --path . || echo "Gagal mengunduh dari Mega: $URL"
             elif [[ "$URL" =~ pixeldrain\.com/u/([a-zA-Z0-9]+) ]]; then
               FILE_ID="${BASH_REMATCH[1]}"
-              curl -L -O -J "https://pixeldrain.com/api/file/$FILE_ID"
+              curl -L -O -J "https://pixeldrain.com/api/file/$FILE_ID" || echo "Gagal mengunduh dari Pixeldrain: $URL"
             elif [[ "$URL" =~ (drive|docs|usercontent)\.google\.com ]] && [ "$ACTIVE_TOOL" != "gdown" ]; then
-              gdown "$URL"
-            elif [ "$ACTIVE_TOOL" = "wget" ]; then
-              wget --content-disposition --trust-server-names --referer="https://www.mediafire.com/" --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL"
-            elif [ "$ACTIVE_TOOL" = "curl" ]; then
-              curl -L -O -J -e "https://www.mediafire.com/" -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL"
-            elif [ "$ACTIVE_TOOL" = "aria2" ]; then
-              aria2c --content-disposition=true --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)" --header="Referer: https://www.mediafire.com/" "$URL"
-            elif [ "$ACTIVE_TOOL" = "gdown" ]; then
-              gdown "$URL"
+              gdown "$URL" || echo "Gagal mengunduh dari Google Drive: $URL"
+            elif [ "$IS_MF" = true ]; then
+              if [ "$ACTIVE_TOOL" = "wget" ]; then
+                wget --content-disposition --trust-server-names --referer="https://www.mediafire.com/" --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL" || echo "Gagal mengunduh MediaFire via wget: $URL"
+              elif [ "$ACTIVE_TOOL" = "curl" ]; then
+                curl -L -O -J -e "https://www.mediafire.com/" -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL" || echo "Gagal mengunduh MediaFire via curl: $URL"
+              elif [ "$ACTIVE_TOOL" = "aria2" ]; then
+                aria2c --content-disposition=true --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)" --header="Referer: https://www.mediafire.com/" "$URL" || echo "Gagal mengunduh MediaFire via aria2: $URL"
+              elif [ "$ACTIVE_TOOL" = "gdown" ]; then
+                gdown "$URL" || echo "Gagal mengunduh MediaFire via gdown: $URL"
+              fi
+            else
+              if [ "$ACTIVE_TOOL" = "wget" ]; then
+                wget --content-disposition --trust-server-names "$URL" || echo "Gagal mengunduh via wget: $URL"
+              elif [ "$ACTIVE_TOOL" = "curl" ]; then
+                curl -L -O -J "$URL" || echo "Gagal mengunduh via curl: $URL"
+              elif [ "$ACTIVE_TOOL" = "aria2" ]; then
+                aria2c --content-disposition=true "$URL" || echo "Gagal mengunduh via aria2: $URL"
+              elif [ "$ACTIVE_TOOL" = "gdown" ]; then
+                gdown "$URL" || echo "Gagal mengunduh via gdown: $URL"
+              fi
             fi
 
-          done < ../urls.txt
-
-          # Hapus file sampah/kontrol sisa unduhan di Folder A
-          rm -f *.php *.html *.htm *.aria2
+          done < ../active_urls.txt
 
           cd ..
           rm -f get_mf.py
