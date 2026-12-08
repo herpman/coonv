@@ -135,8 +135,8 @@ jobs:
         run: |
           mkdir -p scripts
           rclone copy DBOX:scripts ./scripts
-          chmod +x ./scripts/convert_single_video.sh
-          ./scripts/convert_single_video.sh "${{ matrix.item.file }}"
+          chmod +x ./scripts/convert_time.sh
+          ./scripts/convert_time.sh "${{ matrix.item.file }}"
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           TRIM_RANGES: "${{ matrix.item.trim }}"
