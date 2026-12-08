@@ -43,9 +43,9 @@ jobs:
       - name: Install Dependencies & Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y jq python3 python3-pip aria2 wget curl p7zip-full unrar
+          sudo apt-get install -y jq python3 python3-pip aria2 wget curl p7zip-full unrar unzip megatools
           python -m pip install --upgrade pip
-          python -m pip install gdown requests beautifulsoup4
+          python -m pip install gdown requests beautifulsoup4 curl-cffi
 
       - name: Setup Rclone
         uses: AnimMouse/setup-rclone@v1
@@ -76,37 +76,56 @@ jobs:
           TOOL="${{ github.event.inputs.DOWNLOADER }}"
           
           cat << 'EOF' > get_mf.py
-          import sys, requests, re
+          import sys, re
           from bs4 import BeautifulSoup
+          from curl_cffi import requests
 
           url = sys.argv[1]
-          headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-
           try:
-              res = requests.get(url, headers=headers, timeout=15)
+              # Menggunakan curl_cffi untuk bypass Cloudflare/bot protection MediaFire
+              res = requests.get(url, impersonate="chrome110", timeout=25)
               soup = BeautifulSoup(res.text, 'html.parser')
+
               btn = soup.find('a', {'id': 'downloadButton'})
               if btn and 'href' in btn.attrs:
                   print(btn['href'])
               else:
-                  links = re.findall(r'https?://download\d+\.mediafire\.com/[^\s\"\']+', res.text)
-                  print(links[0] if links else '')
+                  alt_btn = soup.select_one('a.input.popsok') or soup.find('a', attrs={'aria-label': 'Download file'})
+                  if alt_btn and 'href' in alt_btn.attrs:
+                      print(alt_btn['href'])
+                  else:
+                      all_matches = re.findall(r'(https?://[a-zA-Z0-9\-\.]*mediafire\.com/[^\s"\'<>]+)', res.text)
+                      valid_link = ''
+                      for m in all_matches:
+                          if 'download' in m and 'file' not in m and 'profile' not in m:
+                              valid_link = m
+                              break
+
+                      if valid_link:
+                          print(valid_link)
+                      else:
+                          links = re.findall(r'https?://download\d+\.mediafire\.com/[^\s\"\']+', res.text)
+                          print(links[0] if links else '')
           except Exception:
               print('')
           EOF
 
           cd downloads
 
-          while IFS= read -r URL || [ -n "$URL" ]; do
-            [[ -z "$URL" || "$URL" =~ ^# ]] && continue
+          while IFS= read -r RAW_LINE || [ -n "$RAW_LINE" ]; do
+            [[ -z "$RAW_LINE" || "$RAW_LINE" =~ ^# ]] && continue
             
-            URL=$(echo "$URL" | xargs)
+            URL=$(echo "$RAW_LINE" | awk -F'|' '{print $1}' | xargs)
+            EXPLICIT_TYPE=$(echo "$RAW_LINE" | awk -F'|' '{if (NF>1) print $2}' | xargs | tr '[:upper:]' '[:lower:]')
+            ACTIVE_TOOL="$TOOL"
 
             echo "---------------------------------------------------"
-            echo "Memproses: $URL menggunakan $TOOL"
+            echo "Memproses: $URL (Type: ${EXPLICIT_TYPE:-auto}, Tool: $ACTIVE_TOOL)"
             echo "---------------------------------------------------"
 
-            if [[ "$URL" == *"mediafire.com"* ]]; then
+            if [ "$EXPLICIT_TYPE" = "gdown" ] || [ "$EXPLICIT_TYPE" = "gdrive" ]; then
+              ACTIVE_TOOL="gdown"
+            elif [[ "$URL" == *"mediafire.com"* ]]; then
               echo "Mendeteksi link MediaFire, mengekstrak direct link..."
               DIRECT_URL=$(python3 ../get_mf.py "$URL")
 
@@ -118,13 +137,20 @@ jobs:
               fi
             fi
 
-            if [ "$TOOL" = "wget" ]; then
-              wget --content-disposition --trust-server-names --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL"
-            elif [ "$TOOL" = "curl" ]; then
-              curl -L -O -J -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL"
-            elif [ "$TOOL" = "aria2" ]; then
+            if [[ "$URL" =~ mega\.nz ]]; then
+              megadl "$URL" --path .
+            elif [[ "$URL" =~ pixeldrain\.com/u/([a-zA-Z0-9]+) ]]; then
+              FILE_ID="${BASH_REMATCH[1]}"
+              curl -L -O -J "https://pixeldrain.com/api/file/$FILE_ID"
+            elif [[ "$URL" =~ (drive|docs|usercontent)\.google\.com ]] && [ "$ACTIVE_TOOL" != "gdown" ]; then
+              gdown "$URL"
+            elif [ "$ACTIVE_TOOL" = "wget" ]; then
+              wget --content-disposition --trust-server-names --referer="https://www.mediafire.com/" --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL"
+            elif [ "$ACTIVE_TOOL" = "curl" ]; then
+              curl -L -O -J -e "https://www.mediafire.com/" -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "$URL"
+            elif [ "$ACTIVE_TOOL" = "aria2" ]; then
               aria2c --content-disposition=true --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)" --header="Referer: https://www.mediafire.com/" "$URL"
-            elif [ "$TOOL" = "gdown" ]; then
+            elif [ "$ACTIVE_TOOL" = "gdown" ]; then
               gdown "$URL"
             fi
 
