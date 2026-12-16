@@ -8,11 +8,46 @@ on:
         required: true
         type: string
       dest_remote_path:
-        description: 'Path tujuan CHD di rclone (contoh: gdrive:PS2/CHD)'
+        description: 'Path tujuan di rclone (contoh: gdrive:PS2/CHD)'
         required: true
         type: string
+      rename_chd:
+        description: 'Aktifkan rename file CHD?'
+        required: false
+        default: false
+        type: boolean
+      chd_name_mode:
+        description: 'Mode rename CHD: "replace" (ganti nama utama, hanya cocok utk 1 file) atau "suffix" (tambah akhiran)'
+        required: false
+        default: 'suffix'
+        type: string
+      chd_name_value:
+        description: 'Nilai rename CHD (contoh jika suffix: " (USA)" -> Game.chd jadi Game (USA).chd)'
+        required: false
+        default: ''
+        type: string
+      make_zip:
+        description: 'Buat file ZIP dari CHD sebelum upload?'
+        required: false
+        default: false
+        type: boolean
+      rename_zip:
+        description: 'Aktifkan rename file ZIP? (hanya berlaku jika make_zip = true)'
+        required: false
+        default: false
+        type: boolean
+      zip_name_mode:
+        description: 'Mode rename ZIP: "replace" (ganti nama utama, hanya cocok utk 1 file) atau "suffix" (tambah akhiran)'
+        required: false
+        default: 'suffix'
+        type: string
+      zip_name_value:
+        description: 'Nilai rename ZIP (contoh jika suffix: "_converted" -> Game.zip jadi Game_converted.zip)'
+        required: false
+        default: ''
+        type: string
       delete_source_after:
-        description: 'Hapus file ISO di remote sumber setelah sukses convert?'
+        description: 'Hapus file ISO di remote sumber setelah sukses?'
         required: false
         default: false
         type: boolean
@@ -30,15 +65,16 @@ jobs:
         with:
           rclone_config: ${{ secrets.RCLONE_CONF }}
 
-      - name: Install mame-tools (chdman)
+      - name: Install mame-tools and zip
         run: |
           sudo apt-get update
-          sudo apt-get install -y mame-tools
+          sudo apt-get install -y mame-tools zip
 
       - name: Create working directories
         run: |
           mkdir -p ./iso_input
           mkdir -p ./chd_output
+          mkdir -p ./final_output
 
       - name: Download ISO files from Rclone
         run: |
@@ -52,28 +88,79 @@ jobs:
           shopt -s nullglob
           cd ./iso_input
 
-          # Proses file .iso dan .cue
           for file in *.iso *.ISO *.cue *.CUE; do
             filename="${file%.*}"
             echo "=========================================="
             echo "Mengonversi: $file -> $filename.chd"
             echo "=========================================="
-            
-            # createcd adalah opsi paling aman untuk PS2 (mendukung CD dan DVD)
+
             chdman createcd -i "$file" -o "../chd_output/${filename}.chd"
-            
-            # Hapus file mentah lokal setelah dikonversi untuk menghemat disk runner
+
             rm -f "$file"
             if [[ "$file" == *.cue || "$file" == *.CUE ]]; then
               rm -f "${filename}".bin "${filename}".BIN
             fi
           done
 
-      - name: Upload CHD files to Rclone
+      - name: Process CHD (Optional Rename)
         run: |
-          echo "Mengunggah file CHD ke ${{ github.event.inputs.dest_remote_path }}..."
-          rclone copy ./chd_output "${{ github.event.inputs.dest_remote_path }}" \
-            --include "*.chd" \
+          shopt -s nullglob
+          RENAME_CHD="${{ github.event.inputs.rename_chd }}"
+          MODE="${{ github.event.inputs.chd_name_mode }}"
+          VAL="${{ github.event.inputs.chd_name_value }}"
+
+          for chd in ./chd_output/*.chd; do
+            base_name=$(basename "$chd" .chd)
+            new_name="$base_name"
+
+            if [[ "$RENAME_CHD" == "true" && -n "$VAL" ]]; then
+              if [[ "$MODE" == "replace" ]]; then
+                new_name="$VAL"
+              else
+                new_name="${base_name}${VAL}"
+              fi
+              echo "Rename CHD: ${base_name}.chd -> ${new_name}.chd"
+            fi
+
+            mv "$chd" "./chd_output/${new_name}.chd"
+          done
+
+      - name: Process ZIP and Final Output (Optional ZIP & Rename ZIP)
+        run: |
+          shopt -s nullglob
+          MAKE_ZIP="${{ github.event.inputs.make_zip }}"
+          RENAME_ZIP="${{ github.event.inputs.rename_zip }}"
+          ZIP_MODE="${{ github.event.inputs.zip_name_mode }}"
+          ZIP_VAL="${{ github.event.inputs.zip_name_value }}"
+
+          for chd in ./chd_output/*.chd; do
+            base_name=$(basename "$chd" .chd)
+
+            if [[ "$MAKE_ZIP" == "true" ]]; then
+              zip_base="$base_name"
+
+              if [[ "$RENAME_ZIP" == "true" && -n "$ZIP_VAL" ]]; then
+                if [[ "$ZIP_MODE" == "replace" ]]; then
+                  zip_base="$ZIP_VAL"
+                else
+                  zip_base="${base_name}${ZIP_VAL}"
+                fi
+                echo "Rename ZIP: ${base_name}.zip -> ${zip_base}.zip"
+              fi
+
+              # -j agar struktur di dalam zip tidak membawa path folder lokal
+              zip -j "./final_output/${zip_base}.zip" "$chd"
+              rm -f "$chd"
+            else
+              mv "$chd" "./final_output/${base_name}.chd"
+            fi
+          done
+
+      - name: Upload results to Rclone
+        run: |
+          echo "Mengunggah hasil ke ${{ github.event.inputs.dest_remote_path }}..."
+          rclone copy ./final_output "${{ github.event.inputs.dest_remote_path }}" \
+            --include "*.{chd,zip}" \
             --progress
 
       - name: Cleanup source files on remote (Optional)
