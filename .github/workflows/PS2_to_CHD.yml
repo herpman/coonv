@@ -1,0 +1,84 @@
+name: Convert PS2 ISO to CHD
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_remote_path:
+        description: 'Path sumber ISO di rclone (contoh: gdrive:PS2/ISO)'
+        required: true
+        type: string
+      dest_remote_path:
+        description: 'Path tujuan CHD di rclone (contoh: gdrive:PS2/CHD)'
+        required: true
+        type: string
+      delete_source_after:
+        description: 'Hapus file ISO di remote sumber setelah sukses convert?'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rclone
+        uses: AnimMouse/setup-rclone@v1
+        with:
+          rclone_config: ${{ secrets.RCLONE_CONF }}
+
+      - name: Install mame-tools (chdman)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mame-tools
+
+      - name: Create working directories
+        run: |
+          mkdir -p ./iso_input
+          mkdir -p ./chd_output
+
+      - name: Download ISO files from Rclone
+        run: |
+          echo "Mengunduh file ISO dari ${{ github.event.inputs.source_remote_path }}..."
+          rclone copy "${{ github.event.inputs.source_remote_path }}" ./iso_input \
+            --include "*.{iso,ISO,bin,BIN,cue,CUE}" \
+            --progress
+
+      - name: Convert ISO/CUE to CHD
+        run: |
+          shopt -s nullglob
+          cd ./iso_input
+
+          # Proses file .iso dan .cue
+          for file in *.iso *.ISO *.cue *.CUE; do
+            filename="${file%.*}"
+            echo "=========================================="
+            echo "Mengonversi: $file -> $filename.chd"
+            echo "=========================================="
+            
+            # createcd adalah opsi paling aman untuk PS2 (mendukung CD dan DVD)
+            chdman createcd -i "$file" -o "../chd_output/${filename}.chd"
+            
+            # Hapus file mentah lokal setelah dikonversi untuk menghemat disk runner
+            rm -f "$file"
+            if [[ "$file" == *.cue || "$file" == *.CUE ]]; then
+              rm -f "${filename}".bin "${filename}".BIN
+            fi
+          done
+
+      - name: Upload CHD files to Rclone
+        run: |
+          echo "Mengunggah file CHD ke ${{ github.event.inputs.dest_remote_path }}..."
+          rclone copy ./chd_output "${{ github.event.inputs.dest_remote_path }}" \
+            --include "*.chd" \
+            --progress
+
+      - name: Cleanup source files on remote (Optional)
+        if: ${{ github.event.inputs.delete_source_after == 'true' }}
+        run: |
+          echo "Menghapus file sumber di remote..."
+          rclone delete "${{ github.event.inputs.source_remote_path }}" \
+            --include "*.{iso,ISO,bin,BIN,cue,CUE}"
