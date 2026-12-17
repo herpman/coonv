@@ -8,6 +8,19 @@ on:
         required: false
         default: ''
         type: string
+      RENAME:
+        description: 'Ubah nama file hasil download?'
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
+      CUSTOM_NAME:
+        description: 'Nama baru (opsional, dipakai jika isi 1 URL di atas; ekstensi otomatis dipertahankan jika tidak ditulis)'
+        required: false
+        default: ''
+        type: string
       DOWNLOADER:
         description: 'Pilih Tool Download'
         required: true
@@ -58,8 +71,14 @@ jobs:
         id: set-matrix
         run: |
           INPUT_URL="${{ github.event.inputs.URL }}"
+          INPUT_NAME="${{ github.event.inputs.CUSTOM_NAME }}"
+
           if [ -n "$INPUT_URL" ]; then
-            echo "$INPUT_URL" > urls.txt
+            if [ -n "$INPUT_NAME" ]; then
+              echo "${INPUT_URL}||${INPUT_NAME}" > urls.txt
+            else
+              echo "$INPUT_URL" > urls.txt
+            fi
           fi
 
           if [ ! -f "urls.txt" ]; then
@@ -113,6 +132,7 @@ jobs:
       - name: Download Files to Folder A
         run: |
           TOOL="${{ github.event.inputs.DOWNLOADER }}"
+          RENAME_MODE="${{ github.event.inputs.RENAME }}"
           
           cat << 'EOF' > get_mf.py
           import sys, re
@@ -156,11 +176,16 @@ jobs:
             
             URL=$(echo "$RAW_LINE" | awk -F'|' '{print $1}' | xargs)
             EXPLICIT_TYPE=$(echo "$RAW_LINE" | awk -F'|' '{if (NF>1) print $2}' | xargs | tr '[:upper:]' '[:lower:]')
+            TARGET_NAME=$(echo "$RAW_LINE" | awk -F'|' '{if (NF>2) print $3}' | xargs)
             ACTIVE_TOOL="$TOOL"
             IS_MF=false
 
+            # Catat daftar file yang sudah ada sebelum download item ini
+            BEFORE_LIST=$(mktemp)
+            find . -maxdepth 1 -type f ! -name "*.txt" -printf "%f\n" | sort > "$BEFORE_LIST"
+
             echo "---------------------------------------------------"
-            echo "Memproses: $URL (Type: ${EXPLICIT_TYPE:-auto}, Tool: $ACTIVE_TOOL)"
+            echo "Memproses: $URL (Type: ${EXPLICIT_TYPE:-auto}, Tool: $ACTIVE_TOOL, Rename: $RENAME_MODE)"
             echo "---------------------------------------------------"
 
             if [ "$EXPLICIT_TYPE" = "gdown" ] || [ "$EXPLICIT_TYPE" = "gdrive" ]; then
@@ -206,6 +231,50 @@ jobs:
                 gdown "$URL" || echo "Gagal mengunduh via gdown: $URL"
               fi
             fi
+
+            # Proses ubah nama file baru jika RENAME='yes' dan TARGET_NAME diisi
+            if [ "$RENAME_MODE" = "yes" ] && [ -n "$TARGET_NAME" ]; then
+              AFTER_LIST=$(mktemp)
+              find . -maxdepth 1 -type f ! -name "*.txt" -printf "%f\n" | sort > "$AFTER_LIST"
+              NEW_FILES=$(comm -13 "$BEFORE_LIST" "$AFTER_LIST")
+              NEW_COUNT=$(printf '%s\n' "$NEW_FILES" | grep -c . || true)
+
+              if [ "$NEW_COUNT" -eq 1 ]; then
+                OLD_FILE=$(printf '%s\n' "$NEW_FILES" | head -n 1)
+                # Pertahankan ekstensi asli jika TARGET_NAME belum punya ekstensi
+                if [[ "$TARGET_NAME" != *.* ]] && [[ "$OLD_FILE" == *.* ]]; then
+                  EXT="${OLD_FILE##*.}"
+                  FINAL_NAME="${TARGET_NAME}.${EXT}"
+                else
+                  FINAL_NAME="$TARGET_NAME"
+                fi
+                mv -f -- "$OLD_FILE" "$FINAL_NAME"
+                echo "Nama file diubah: '$OLD_FILE' -> '$FINAL_NAME'"
+              elif [ "$NEW_COUNT" -gt 1 ]; then
+                IDX=1
+                while IFS= read -r OLD_FILE; do
+                  [ -z "$OLD_FILE" ] && continue
+                  if [[ "$TARGET_NAME" == *.* ]]; then
+                    BASE="${TARGET_NAME%.*}"
+                    EXT="${TARGET_NAME##*.}"
+                    FINAL_NAME="${BASE}_${IDX}.${EXT}"
+                  elif [[ "$OLD_FILE" == *.* ]]; then
+                    EXT="${OLD_FILE##*.}"
+                    FINAL_NAME="${TARGET_NAME}_${IDX}.${EXT}"
+                  else
+                    FINAL_NAME="${TARGET_NAME}_${IDX}"
+                  fi
+                  mv -f -- "$OLD_FILE" "$FINAL_NAME"
+                  echo "Nama file diubah: '$OLD_FILE' -> '$FINAL_NAME'"
+                  IDX=$((IDX + 1))
+                done <<< "$NEW_FILES"
+              else
+                echo "Peringatan: Tidak ada file baru terdeteksi untuk diubah namanya."
+              fi
+              rm -f "$AFTER_LIST"
+            fi
+
+            rm -f "$BEFORE_LIST"
 
           done < ../active_urls.txt
 
